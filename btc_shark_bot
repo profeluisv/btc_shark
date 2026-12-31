@@ -18,7 +18,7 @@ OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-3.0;OPTIONS_FEE_PCT=0.03;OPTIO
 MAX_EXPIRIES=2;MAX_SHOW=2;GEX_WALL_DAYS=2.5
 HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
 TELEGRAM_TOKEN="9092933027:AAGFua_6Z7ieT6XcE1l_ib5EXRP3zdCPlvw"
-TELEGRAM_CHANNEL="btc_megalodon"
+TELEGRAM_CHANNEL="@btc_megalodon"
 BINANCE_HOSTS=["https://data-api.binance.vision","https://api.binance.com"]
 logging.Formatter.converter=time.gmtime
 logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
