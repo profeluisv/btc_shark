@@ -399,7 +399,7 @@ def build_options_block(ctx,live_spot,mc,garch_ann):
  elif dvol is not None:reg_txt+=f"{dvol:.1f} ({regime})"
  else:reg_txt+=regime
  gex_txt="GEX 2d: n/a"
- if st7_gex is not None:gex_txt=f"GEX 2d: {'🟢' if gex_pos else '🔴'} ${st7_gex/1e6:+.2f}M {'CONTAIN (+)' if gex_pos else 'AMPLIFY (-)'}"
+ if st7_gex is not None:gex_txt=f"GEX 2d: {'🟢' if gex_pos else '🔴'} {'+' if st7_gex>=0 else '-'}${abs(st7_gex)/1e6:.2f}M {'CONTAIN (+)' if gex_pos else 'AMPLIFY (-)'}"
  gamma_lines=["GAMMA GEX",SEP,f"Spot: {live_spot:,.0f}",f"Flip: {flip:,.0f}" if flip else "Flip: n/a",_fmt_wall("Call OI",call_w),_fmt_wall("Put OI",put_w),gex_txt]
  lines=["",f"OPTIONS (1-7d | Cross | {OPTIONS_QTY:.2f} BTC)",SEP];total_trades,first_tag=0,""
  if mk and chain:
