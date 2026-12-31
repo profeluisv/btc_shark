@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# btc_shark_v6.0.py
+# btc_shark_v6.1.py (GitHub - Token manual)
 # BTCUSDT Spot 1x + Opciones 1-7d (Live Spot + GJR-GARCH Student-t + FHS + VRP + GEX)
 
 import csv,json,logging,math,os,sys,time
@@ -8,13 +8,13 @@ import numpy as np,requests
 try:BASE_DIR=os.path.dirname(os.path.abspath(__file__))
 except NameError:BASE_DIR=os.getcwd()
 P=lambda n:os.path.join(BASE_DIR,n)
-ENV_PATH=P(".env");LOG_PATH=P("btc_shark.log");PARAM_PATH=P("garch_params.json");HIST_PATH=P("garch_historial.csv");CALIB_PATH=P("calib.json");DVOL_PATH=P("dvol_hist.json")
+LOG_PATH=P("btc_shark.log");PARAM_PATH=P("garch_params.json");HIST_PATH=P("garch_historial.csv");CALIB_PATH=P("calib.json");DVOL_PATH=P("dvol_hist.json")
 SEP="--------------------"
 BODY_FILTER=60.0;TRIGGER_MULT=0.75;STOP_GARCH_MULT=2.0;TP_MULT=7.0;TRAIL_DAYS=5;SMA_LEN=50;PRE_D=500;USE_HALVING=False
 RISK_PCT=2.0;MAX_SIZE_PCT=100.0;MC_RUNS=10000;MC_DAYS=7;MLE_LOOKBACK=1000;MC_LOOKBACK=500;PERSIST_MIN=0.75
 GARCH_A,GARCH_B,GARCH_G,GARCH_NU=0.05,0.90,0.04,4.0
 PARAM_DAYS=7;OPTIONS_QTY=0.01;OPTIONS_WIDTH=1000;OPTIONS_MAX_DEBIT_PCT=50.0;OPTIONS_MIN_ROI_PCT=5.0;OPTIONS_MIN_PWIN=35.0
-OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-2.5;OPTIONS_FEE_PCT=0.03;MAX_EXPIRIES=2;MAX_SHOW=2;GEX_WALL_DAYS=2.0
+OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-2.5;OPTIONS_FEE_PCT=0.03;MAX_EXPIRIES=2;MAX_SHOW=2;GEX_WALL_DAYS=2.5
 HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
 TELEGRAM_TOKEN="9092933027:AAGFua_6Z7ieT6XcE1l_ib5EXRP3zdCPlvw"
 TELEGRAM_CHANNEL="@btc_megalodon"
@@ -23,12 +23,6 @@ logging.Formatter.converter=time.gmtime
 logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
 log=logging.getLogger("btc_shark")
 class SignalError(Exception):pass
-def load_env(path=ENV_PATH):
- if not os.path.exists(path):return
- for line in open(path,encoding="utf-8"):
-  line=line.strip()
-  if not line or line[0]=="#" or "=" not in line:continue
-  k,v=line.split("=",1);os.environ.setdefault(k.strip(),v.strip().strip('"').strip("'"))
 def esc(s):return str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
 def mono(lines):return "\n".join(f"<code>{esc(l)}</code>" if l.strip() else "" for l in lines)
 def ny_tz(d):
@@ -129,7 +123,7 @@ def _nelder_mead(fun,x0,lo,hi,maxiter=500):
 def fit_gjr_t(r_raw,lr):
  r=r_raw-float(np.mean(r_raw));p_neg=float(np.mean(r<0))
  def nll(p):
-  a,b,g,nu=p;pers=a+b*1+g*p_neg
+  a,b,g,nu=p;pers=a+b+g*p_neg
   if min(a,b,g)<0 or pers>=0.999 or nu<=2.2:return 1e10
   cn=math.lgamma((nu+1.0)/2.0)-math.lgamma(nu/2.0)-0.5*math.log(math.pi*(nu-2.0))
   w=lr*(1.0-pers);var=lr;s=0.0;k1=0.5*(nu+1.0);k2=nu-2.0
@@ -182,16 +176,17 @@ def garch_series(closes,a,b,g,p_neg,lr):
  r_raw=np.diff(np.log(cl));r=r_raw-float(np.mean(r_raw));w=lr*(1.0-(a+b+g*p_neg));var=lr;sig=np.empty(len(r))
  for i,x in enumerate(r):sig[i]=math.sqrt(var);var=w+(a+g*(x<0))*x*x+b*var
  return r,sig,w,float(var)
-def _touch_prob(mc,spot_px,level,direction,days=1.0,sub=12,seed=0):
+def _touch_prob(mc,spot_px,level,direction,days=1.0):
  logp=mc["logp"];vph=mc["vp_hist"];n=logp.shape[0];d=int(min(logp.shape[1],max(1,math.ceil(days))))
- rng=np.random.default_rng(seed);touched=np.zeros(n,dtype=bool);start=np.full(n,math.log(spot_px),dtype=float);target=math.log(level)
+ start=np.full(n,math.log(spot_px),dtype=float);target=math.log(level);p_never=np.ones(n,dtype=float)
  for k in range(d):
-  end=logp[:,k];var=np.maximum(vph[:,k],0.0)
-  for j in range(1,sub+1):
-   u=j/float(sub);sim=start+u*(end-start)+np.sqrt(np.maximum(var*u*(1.0-u),0.0))*rng.standard_normal(n)
-   touched|=(sim>=target) if direction=="up" else (sim<=target)
-  start=end
- return float(touched.mean()*100.0)
+  end=logp[:,k];var=np.maximum(vph[:,k],1e-12)
+  if direction=="up":
+   hit=(start>=target)|(end>=target);pk=np.where(hit,1.0,np.exp(-2.0*(target-start)*(target-end)/var))
+  else:
+   hit=(start<=target)|(end<=target);pk=np.where(hit,1.0,np.exp(-2.0*(start-target)*(end-target)/var))
+  p_never*=np.clip(1.0-pk,0.0,1.0);start=end
+ return float((1.0-p_never).mean()*100.0)
 def monte_carlo(closes,spot_px,seed):
  a,b,g,nu,p_neg,lr=load_params(closes);r,sig,w,var=garch_series(closes,a,b,g,p_neg,lr)
  pool=r[-MC_LOOKBACK:]/sig[-MC_LOOKBACK:];pool=pool[np.isfinite(pool)]
@@ -206,8 +201,7 @@ def monte_carlo(closes,spot_px,seed):
  v_fore=var;var_path=[]
  for _ in range(MC_DAYS):var_path.append(v_fore);v_fore=w+(a+b+g*p_neg)*v_fore
  out={"res":res,"sup":sup,"break_r":br,"break_s":bs,"sigma":sigma_1d,"sigma_lr":math.sqrt(lr),"params":(a,b,g,nu),"garch_hist":sig[-365:]*math.sqrt(365.0)*100.0,"logp":logp,"vp_hist":vp_hist,"var_path":np.asarray(var_path,dtype=float)}
- out["touch_r"]=_touch_prob(out,spot_px,res,"up",days=1.0,seed=seed+101)
- out["touch_s"]=_touch_prob(out,spot_px,sup,"down",days=1.0,seed=seed+202)
+ out["touch_r"]=_touch_prob(out,spot_px,res,"up",days=1.0);out["touch_s"]=_touch_prob(out,spot_px,sup,"down",days=1.0)
  for d in (1,2,3,4,5):
   col=logp[:,d-1];out[f"lo{d}"]=float(np.exp(np.percentile(col,10)));out[f"hi{d}"]=float(np.exp(np.percentile(col,90)))
  return out
@@ -276,7 +270,7 @@ def _gv(it,s):
  d1=(math.log(s/k)+0.5*iv*iv*T)/sv
  return oi*(math.exp(-0.5*d1*d1)/(math.sqrt(2.0*math.pi)*s*sv))*0.01*(s*s)*(1.0 if cp=="C" else -1.0)
 def _net_gex(gex_items,spot_s):
- return sum(_gv(i,spot_s) for i in gex_items),sum(_gv(i,spot_s) for i in gex_items if i[5]<=2.0)
+ return sum(_gv(i,spot_s) for i in gex_items),sum(_gv(i,spot_s) for i in gex_items if i[5]<=GEX_WALL_DAYS)
 def _gex_walls(gex_items,spot):
  by_k={}
  for i in gex_items:
@@ -402,7 +396,7 @@ def build_options_block(ctx,live_spot,mc,garch_ann):
  else:reg_txt+=regime
  gex_txt="GEX 2d: n/a"
  if st7_gex is not None:gex_txt=f"GEX 2d: {'🟢' if gex_pos else '🔴'} ${st7_gex/1e6:+.2f}M {'CONTAIN (+)' if gex_pos else 'AMPLIFY (-)'}"
- gamma_lines=["GAMMA GEX",SEP,f"Spot: {live_spot:,.0f}",f"Flip: {flip:,.0f}" if flip else "Flip: n/a",_fmt_wall("Call OI",call_w),_fmt_wall("Put OI",put_w),gex_txt]
+ gamma_lines=["GAMMA GEX",SEP,f"Spot: {live_spot:,.0f}",f"Flip: {flip:,.0f}" if flip else "Flip: n/a",_fmt_wall("Call Wall",call_w),_fmt_wall("Put Wall",put_w),gex_txt]
  lines=["",f"OPTIONS (1-7d | Cross | {OPTIONS_QTY:.2f} BTC)",SEP];total_trades,first_tag=0,""
  if mk and chain:
   for idx,m in enumerate(_pick_expiries(mk)):
@@ -444,7 +438,7 @@ def build_message():
  if opt_cnt==0:opt_sum="OPTIONS 🔴 NO TRADE"
  elif opt_cnt==1:opt_sum=f"OPTIONS 🟢 1 Trade ({opt_tag})" if not spot_ok else "OPTIONS 🟢 1 Trade"
  else:opt_sum=f"OPTIONS 🟢 {opt_cnt} Trades"
- head=["🟧 BITCOIN v6.0",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
+ head=["🟧 BITCOIN v6.1",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
  return mono(head+spot_lines+opt_lines),f"{ctx['mode']}|opt={opt_cnt}"
 def _split_html(text,limit=4000):
  if len(text)<=limit:return [text]
@@ -460,10 +454,10 @@ def send_telegram(text):
   r=http("POST",f"https://api.telegram.org/bot{token}/sendMessage",data={"chat_id":chat_id,"text":part,"parse_mode":"HTML","disable_web_page_preview":"true"})
   if not r.json().get("ok"):raise SignalError(f"Telegram respondio: {r.text[:200]}")
 def main():
- if not TELEGRAM_TOKEN or not TELEGRAM_CHANNEL:
+ if not TELEGRAM_TOKEN or "PEGA_AQUI" in TELEGRAM_TOKEN or not TELEGRAM_CHANNEL or "PEGA_AQUI" in TELEGRAM_CHANNEL:
   sys.exit("[ERROR] Configura TELEGRAM_TOKEN y TELEGRAM_CHANNEL en el script")
  try:
-  message,status=build_message();log.info("v6.0 Longitud mensaje: %d chars",len(message));send_telegram(message)
-  log.info("v6.0 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
- except Exception as exc:log.exception("v6.0 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
+  message,status=build_message();log.info("v6.1 Longitud mensaje: %d chars",len(message));send_telegram(message)
+  log.info("v6.1 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
+ except Exception as exc:log.exception("v6.1 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
 if __name__=="__main__":main()
