@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+# btc_shark_v6.0.py
+# BTCUSDT Spot 1x + Opciones 1-7d (Live Spot + GJR-GARCH Student-t + FHS + VRP + GEX)
+
+import csv,json,logging,math,os,sys,time
+from datetime import datetime,timezone,timedelta
+import numpy as np,requests
+try:BASE_DIR=os.path.dirname(os.path.abspath(__file__))
+except NameError:BASE_DIR=os.getcwd()
+P=lambda n:os.path.join(BASE_DIR,n)
+ENV_PATH=P(".env");LOG_PATH=P("btc_shark.log");PARAM_PATH=P("garch_params.json");HIST_PATH=P("garch_historial.csv");CALIB_PATH=P("calib.json");DVOL_PATH=P("dvol_hist.json")
+SEP="--------------------"
+BODY_FILTER=60.0;TRIGGER_MULT=0.75;STOP_GARCH_MULT=2.0;TP_MULT=7.0;TRAIL_DAYS=5;SMA_LEN=50;PRE_D=500;USE_HALVING=False
+RISK_PCT=2.0;MAX_SIZE_PCT=100.0;MC_RUNS=10000;MC_DAYS=7;MLE_LOOKBACK=1000;MC_LOOKBACK=500;PERSIST_MIN=0.75
+GARCH_A,GARCH_B,GARCH_G,GARCH_NU=0.05,0.90,0.04,4.0
+PARAM_DAYS=7;OPTIONS_QTY=0.01;OPTIONS_WIDTH=1000;OPTIONS_MAX_DEBIT_PCT=50.0;OPTIONS_MIN_ROI_PCT=5.0;OPTIONS_MIN_PWIN=35.0
+OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-2.5;OPTIONS_FEE_PCT=0.03;MAX_EXPIRIES=2;MAX_SHOW=2;GEX_WALL_DAYS=2.0
+HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
+BINANCE_HOSTS=["https://data-api.binance.vision","https://api.binance.com"]
+logging.Formatter.converter=time.gmtime
+logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
+log=logging.getLogger("btc_shark")
+class SignalError(Exception):pass
+def load_env(path=ENV_PATH):
+ if not os.path.exists(path):return
+ for line in open(path,encoding="utf-8"):
+  line=line.strip()
+  if not line or line[0]=="#" or "=" not in line:continue
+  k,v=line.split("=",1);os.environ.setdefault(k.strip(),v.strip().strip('"').strip("'"))
+def esc(s):return str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+def mono(lines):return "\n".join(f"<code>{esc(l)}</code>" if l.strip() else "" for l in lines)
+def ny_tz(d):
+ y=d.year;mar=1+(6-datetime(y,3,1).weekday())%7+7;nov=1+(6-datetime(y,11,1).weekday())%7
+ return timezone(timedelta(hours=-4 if datetime(y,3,mar,7,tzinfo=timezone.utc)<=d<datetime(y,11,nov,6,tzinfo=timezone.utc) else -5))
+def format_ny(dt):
+ dt=dt.astimezone(ny_tz(dt));h=dt.hour%12 or 12
+ return f"{dt.strftime('%a, %b')} {dt.day} · {h}:{dt.minute:02d} {'AM' if dt.hour<12 else 'PM'} (NY)"
+def http(method,url,retries=3,**kw):
+ last=None
+ for i in range(retries):
+  try:
+   r=requests.request(method,url,timeout=15,**kw)
+   if r.status_code==429:
+    wait=2
+    try:wait=int(r.json().get("parameters",{}).get("retry_after",2))
+    except Exception:pass
+    time.sleep(min(wait,30));last=f"429 de {url}";continue
+   r.raise_for_status();return r
+  except Exception as exc:last=exc;time.sleep(2*(i+1))
+ raise SignalError(f"Peticion fallida ({url}): {last}")
+def valid(c):
+ o,h,l,x=c["open"],c["high"],c["low"],c["close"]
+ return all(v==v and v>0 for v in (o,h,l,x)) and h>=l and l<=min(o,x) and h>=max(o,x)
+def _row(t,k):return {"start":datetime.fromtimestamp(t,timezone.utc),"open":float(k[1]),"high":float(k[2]),"low":float(k[3]),"close":float(k[4])}
+def daily_rows_binance(host,limit=1000):
+ r=http("GET",host+"/api/v3/klines",params={"symbol":"BTCUSDT","interval":"1d","limit":limit})
+ return [_row(k[0]/1000,k) for k in r.json()]
+def daily_rows_kraken():
+ r=http("GET","https://api.kraken.com/0/public/OHLC",params={"pair":"XBTUSD","interval":1440})
+ res=r.json()["result"];rows=res[[k for k in res if k!="last"][0]]
+ return [_row(int(k[0]),k) for k in rows]
+def get_daily_rows(today_start):
+ sources=[("Binance "+h.split("//")[1].split("/")[0],(lambda h=h:daily_rows_binance(h))) for h in BINANCE_HOSTS]
+ sources.append(("Kraken",daily_rows_kraken))
+ best_name,best_rows=None,[]
+ for name,fn in sources:
+  try:
+   rows=[c for c in fn() if c["start"]<today_start]
+   if len(rows)<SMA_LEN:raise SignalError(f"{name}: solo {len(rows)} velas")
+   if not all(valid(c) for c in rows[-SMA_LEN:]):raise SignalError(f"{name}: velas invalidas")
+   rows.sort(key=lambda c:c["start"])
+   if len(rows)>len(best_rows):best_name,best_rows=name,rows
+   if len(best_rows)>=MLE_LOOKBACK-1:break
+  except Exception as exc:log.warning("%s fallo: %s",name,exc)
+ if not best_rows:raise SignalError("Ninguna fuente entrego velas validas")
+ log.info("Fuente elegida: %s (%d velas)",best_name,len(best_rows))
+ return best_rows
+def fetch_live_spot(fallback):
+ for h in BINANCE_HOSTS:
+  try:
+   r=requests.get(h+"/api/v3/ticker/price",params={"symbol":"BTCUSDT"},timeout=8)
+   if r.status_code==200:
+    px=float(r.json()["price"])
+    if px>0:return px
+  except Exception:pass
+ try:
+  r=requests.get("https://api.kraken.com/0/public/Ticker",params={"pair":"XBTUSD"},timeout=8)
+  if r.status_code==200:
+   res=r.json()["result"];px=float(res[[k for k in res][0]]["c"][0])
+   if px>0:return px
+ except Exception:pass
+ return float(fallback)
+def in_pre_halving(d):
+ for h in HALVINGS:
+  t=datetime.strptime(h,"%Y-%m-%d").replace(tzinfo=timezone.utc)
+  if t-timedelta(days=PRE_D)<d<=t:return True,h
+ return False,None
+def _nelder_mead(fun,x0,lo,hi,maxiter=500):
+ lo,hi=np.asarray(lo,float),np.asarray(hi,float);n=len(x0)
+ def f(x):
+  v=fun(np.clip(x,lo,hi));return float(v) if np.isfinite(v) else 1e18
+ def run(start,scale):
+  p0=np.clip(np.asarray(start,float),lo,hi);sim=[p0]
+  for i in range(n):
+   p=p0.copy();step=scale*(abs(p[i]) if p[i]!=0 else 1.0)*0.5+1e-4;p[i]+=step
+   if p[i]>hi[i]:p[i]=p0[i]-step
+   sim.append(np.clip(p,lo,hi))
+  sim=np.array(sim);fv=np.array([f(p) for p in sim])
+  for _ in range(maxiter):
+   o=np.argsort(fv);sim,fv=sim[o],fv[o]
+   if abs(fv[-1]-fv[0])<1e-9 and np.max(np.abs(sim[1:]-sim[0]))<1e-7:break
+   c=sim[:-1].mean(axis=0);xr=np.clip(2.0*c-sim[-1],lo,hi);fr=f(xr)
+   if fr<fv[0]:
+    xe=np.clip(c+2.0*(c-sim[-1]),lo,hi);fe=f(xe);sim[-1],fv[-1]=(xe,fe) if fe<fr else (xr,fr)
+   elif fr<fv[-2]:sim[-1],fv[-1]=xr,fr
+   else:
+    ref=xr if fr<fv[-1] else sim[-1];xc=np.clip(0.5*(c+ref),lo,hi);fc=f(xc)
+    if fc<min(fr,fv[-1]):sim[-1],fv[-1]=xc,fc
+    else:sim[1:]=np.clip(0.5*(sim[0]+sim[1:]),lo,hi);fv[1:]=[f(p) for p in sim[1:]]
+  i=int(np.argmin(fv));return sim[i],float(fv[i])
+ x,fx=run(x0,0.2)
+ for _ in range(2):
+  x2,f2=run(x,0.05)
+  if f2<fx-1e-10:x,fx=x2,f2
+  else:break
+ return np.clip(x,lo,hi),fx
+def fit_gjr_t(r_raw,lr):
+ r=r_raw-float(np.mean(r_raw));p_neg=float(np.mean(r<0))
+ def nll(p):
+  a,b,g,nu=p;pers=a+b*1+g*p_neg
+  if min(a,b,g)<0 or pers>=0.999 or nu<=2.2:return 1e10
+  cn=math.lgamma((nu+1.0)/2.0)-math.lgamma(nu/2.0)-0.5*math.log(math.pi*(nu-2.0))
+  w=lr*(1.0-pers);var=lr;s=0.0;k1=0.5*(nu+1.0);k2=nu-2.0
+  for x in r:
+   if var<=1e-12:return 1e10
+   s+=-cn+0.5*math.log(var)+k1*math.log(1.0+(x*x)/(var*k2));var=w+(a+g*(x<0))*x*x+b*var
+  return s
+ lo,hi=[1e-4,0.30,0.0,2.3],[0.25,0.98,0.35,35.0];best_x,best_f=None,None
+ for x0 in ([0.04,0.89,0.05,5.0],[0.07,0.86,0.08,4.0],[0.03,0.92,0.03,6.0]):
+  x,fx=_nelder_mead(nll,x0,lo,hi)
+  if best_f is None or fx<best_f:best_x,best_f=x,fx
+ a,b,g,nu=(float(v) for v in best_x);pers=a+b+g*p_neg
+ if pers<PERSIST_MIN:raise SignalError(f"persistencia baja ({pers:.3f})")
+ return a,b,g,nu,p_neg
+def append_hist(date_str,origen,a,b,g,pers):
+ try:
+  nuevo=not os.path.exists(HIST_PATH)
+  if not nuevo:
+   with open(HIST_PATH,encoding="utf-8") as fh:
+    if any(row.startswith(date_str+",") for row in fh):return
+  with open(HIST_PATH,"a",newline="",encoding="utf-8") as fh:
+   w=csv.writer(fh)
+   if nuevo:w.writerow(["fecha","origen","a","b","g","persistencia"])
+   w.writerow([date_str,origen,f"{a:.4f}",f"{b:.4f}",f"{g:.4f}",f"{pers:.4f}"])
+ except Exception as exc:log.warning("No se pudo registrar historial: %s",exc)
+def load_params(closes):
+ r_raw=np.diff(np.log(np.asarray(closes[-MLE_LOOKBACK-1:],dtype=float)));lr=float(np.var(r_raw,ddof=1))
+ today_str=datetime.now(timezone.utc).strftime("%Y-%m-%d");saved={}
+ def dump(ok,a,b,g,nu,pn):
+  with open(PARAM_PATH,"w",encoding="utf-8") as fh:json.dump({"date":today_str,"ok":ok,"model":"gjr_t","a":a,"b":b,"g":g,"nu":nu,"p_neg":pn,"lr":lr},fh)
+ try:
+  with open(PARAM_PATH,encoding="utf-8") as fh:saved=json.load(fh)
+  age=(datetime.now(timezone.utc).date()-datetime.strptime(saved["date"],"%Y-%m-%d").date()).days
+  if saved.get("model")=="gjr_t" and saved.get("ok") and age<PARAM_DAYS:return saved["a"],saved["b"],saved["g"],saved["nu"],saved["p_neg"],lr
+ except Exception:pass
+ try:
+  a,b,g,nu,p_neg=fit_gjr_t(r_raw,lr);dump(True,a,b,g,nu,p_neg)
+  append_hist(today_str,"AJUSTE REAL (MLE-T)",a,b,g,a+b+g*p_neg)
+  return a,b,g,nu,p_neg,lr
+ except Exception as exc:
+  log.error("Ajuste MLE-T fallido: %s",exc)
+  if saved.get("model")=="gjr_t" and "a" in saved:a,b,g,nu,p_neg=saved["a"],saved["b"],saved["g"],saved["nu"],saved["p_neg"];origen="RESPALDO PREVIO"
+  else:a,b,g,nu,p_neg=GARCH_A,GARCH_B,GARCH_G,GARCH_NU,0.50;origen="RESPALDO FIJO"
+  try:dump(False,a,b,g,nu,p_neg);append_hist(today_str,origen,a,b,g,a+b+g*p_neg)
+  except Exception:pass
+  return a,b,g,nu,p_neg,lr
+def garch_series(closes,a,b,g,p_neg,lr):
+ cl=np.asarray(closes[-MLE_LOOKBACK-1:],dtype=float)
+ if len(cl)<120:raise SignalError("Velas insuficientes para volatilidad")
+ r_raw=np.diff(np.log(cl));r=r_raw-float(np.mean(r_raw));w=lr*(1.0-(a+b+g*p_neg));var=lr;sig=np.empty(len(r))
+ for i,x in enumerate(r):sig[i]=math.sqrt(var);var=w+(a+g*(x<0))*x*x+b*var
+ return r,sig,w,float(var)
+def _touch_prob(mc,spot_px,level,direction,days=1.0,sub=12,seed=0):
+ logp=mc["logp"];vph=mc["vp_hist"];n=logp.shape[0];d=int(min(logp.shape[1],max(1,math.ceil(days))))
+ rng=np.random.default_rng(seed);touched=np.zeros(n,dtype=bool);start=np.full(n,math.log(spot_px),dtype=float);target=math.log(level)
+ for k in range(d):
+  end=logp[:,k];var=np.maximum(vph[:,k],0.0)
+  for j in range(1,sub+1):
+   u=j/float(sub);sim=start+u*(end-start)+np.sqrt(np.maximum(var*u*(1.0-u),0.0))*rng.standard_normal(n)
+   touched|=(sim>=target) if direction=="up" else (sim<=target)
+  start=end
+ return float(touched.mean()*100.0)
+def monte_carlo(closes,spot_px,seed):
+ a,b,g,nu,p_neg,lr=load_params(closes);r,sig,w,var=garch_series(closes,a,b,g,p_neg,lr)
+ pool=r[-MC_LOOKBACK:]/sig[-MC_LOOKBACK:];pool=pool[np.isfinite(pool)]
+ if len(pool)<100:raise SignalError("Residuales insuficientes")
+ rs=np.random.default_rng(seed);eps=rs.choice(pool,size=(MC_RUNS,MC_DAYS),replace=True)
+ vp=np.full(MC_RUNS,var,dtype=float);vp_hist=np.empty((MC_RUNS,MC_DAYS),dtype=float);steps=np.empty((MC_RUNS,MC_DAYS),dtype=float)
+ for k in range(MC_DAYS):
+  vp_hist[:,k]=vp;st_k=np.sqrt(vp)*eps[:,k];steps[:,k]=st_k;vp=w+(a+g*(st_k<0))*(st_k*st_k)+b*vp
+ logp=math.log(spot_px)+np.cumsum(steps,axis=1);sigma_1d=math.sqrt(var);c=math.sqrt(2.0/math.pi)
+ res=float(spot_px*math.exp(c*sigma_1d));sup=float(spot_px*math.exp(-c*sigma_1d))
+ br=float((logp[:,0]>math.log(res)).mean()*100.0);bs=float((logp[:,0]<math.log(sup)).mean()*100.0)
+ v_fore=var;var_path=[]
+ for _ in range(MC_DAYS):var_path.append(v_fore);v_fore=w+(a+b+g*p_neg)*v_fore
+ out={"res":res,"sup":sup,"break_r":br,"break_s":bs,"sigma":sigma_1d,"sigma_lr":math.sqrt(lr),"params":(a,b,g,nu),"garch_hist":sig[-365:]*math.sqrt(365.0)*100.0,"logp":logp,"vp_hist":vp_hist,"var_path":np.asarray(var_path,dtype=float)}
+ out["touch_r"]=_touch_prob(out,spot_px,res,"up",days=1.0,seed=seed+101)
+ out["touch_s"]=_touch_prob(out,spot_px,sup,"down",days=1.0,seed=seed+202)
+ for d in (1,2,3,4,5):
+  col=logp[:,d-1];out[f"lo{d}"]=float(np.exp(np.percentile(col,10)));out[f"hi{d}"]=float(np.exp(np.percentile(col,90)))
+ return out
+def _save_dvol_cache(today_str,val):
+ hist={}
+ try:
+  if os.path.exists(DVOL_PATH):
+   with open(DVOL_PATH,encoding="utf-8") as fh:hist=json.load(fh)
+ except Exception:hist={}
+ hist[today_str]=float(val);keys=sorted(hist.keys())[-400:];hist={k:hist[k] for k in keys}
+ try:
+  with open(DVOL_PATH,"w",encoding="utf-8") as fh:json.dump(hist,fh)
+ except Exception:pass
+ return np.array([hist[k] for k in keys[-365:]],dtype=float)
+def _rg(p):return "High" if p>=0.70 else "Low" if p<=0.30 else "Mid"
+def fetch_dvol_regime(garch_hist=None,iv_30d=None):
+ today_str=datetime.now(timezone.utc).strftime("%Y-%m-%d");end_ts=int(time.time()*1000)
+ try:
+  r=requests.get("https://www.deribit.com/api/v2/public/get_volatility_index_data",params={"currency":"BTC","start_timestamp":end_ts-400*86400*1000,"end_timestamp":end_ts,"resolution":"1D"},timeout=10)
+  if r.status_code==200:
+   data=r.json().get("result",{}).get("data",[]);vals=[x[4] for x in data if x[4] is not None]
+   if len(vals)>=30:
+    arr=np.array(vals[-365:],dtype=float);cur=float(arr[-1]);pct=float((arr<=cur).mean());return _rg(pct),cur,pct*100.0
+ except Exception:pass
+ cur=None
+ try:
+  r2=requests.get("https://www.deribit.com/api/v2/public/get_index_price",params={"index_name":"btcdvol_usdc"},timeout=10)
+  if r2.status_code==200:
+   px=float(r2.json().get("result",{}).get("index_price") or 0)
+   if px>0:cur=px
+ except Exception:pass
+ if cur is None and iv_30d is not None and iv_30d>0:cur=float(iv_30d)
+ if cur is None:return "Mid",None,None
+ arr=_save_dvol_cache(today_str,cur)
+ ref=arr if len(arr)>=30 else (np.asarray(garch_hist,dtype=float) if garch_hist is not None and len(garch_hist)>=30 else None)
+ if ref is None:return "Mid",cur,None
+ pct=float((ref<=cur).mean());return _rg(pct),cur,pct*100.0
+def fetch_deribit_snapshot(spot):
+ try:
+  r=http("GET","https://www.deribit.com/api/v2/public/get_book_summary_by_currency",params={"currency":"BTC","kind":"option"})
+  rows=r.json().get("result",[]);now=datetime.now(timezone.utc);chain,groups,gex_items,iv30_cands={},{},[],[]
+  for t in rows:
+   parts=str(t.get("instrument_name","")).split("-")
+   if len(parts)!=4:continue
+   try:
+    exp=datetime.strptime(parts[1],"%d%b%y").replace(hour=8,minute=0,second=0,microsecond=0,tzinfo=timezone.utc)
+    k=float(parts[2]);cp=parts[3];iv=float(t.get("mark_iv") or 0);und=float(t.get("underlying_price") or spot);oi=float(t.get("open_interest") or 0)
+   except Exception:continue
+   days=(exp-now).total_seconds()/86400.0
+   if days<=0.05 or iv<=0:continue
+   bid,ask=t.get("bid_price"),t.get("ask_price")
+   chain[(exp.date(),k,cp)]=(float(bid)*und if bid else None,float(ask)*und if ask else None)
+   if 1.0<=days<=7.0:groups.setdefault(exp,[]).append((k,iv,days))
+   if 20.0<=days<=45.0:iv30_cands.append((abs(days-30.0)+abs(k-spot)/max(spot,1.0)*100.0,iv))
+   if oi>0:gex_items.append((k,cp,iv/100.0,days/365.0,oi,days))
+  mk=[]
+  for exp in sorted(groups):
+   atm=min(groups[exp],key=lambda x:abs(x[0]-spot));mk.append((round(atm[1],1),exp,atm[2]))
+  iv_30d=min(iv30_cands,key=lambda x:x[0])[1] if iv30_cands else None
+  return chain,mk,gex_items,iv_30d
+ except Exception as exc:
+  log.warning("Deribit snapshot no disponible: %s",exc);return {},[],[],None
+def _gv(it,s):
+ k,cp,iv,T,oi,d=it;sv=iv*math.sqrt(T)
+ if sv<=0:return 0.0
+ d1=(math.log(s/k)+0.5*iv*iv*T)/sv
+ return oi*(math.exp(-0.5*d1*d1)/(math.sqrt(2.0*math.pi)*s*sv))*0.01*(s*s)*(1.0 if cp=="C" else -1.0)
+def _net_gex(gex_items,spot_s):
+ return sum(_gv(i,spot_s) for i in gex_items),sum(_gv(i,spot_s) for i in gex_items if i[5]<=2.0)
+def _gex_walls(gex_items,spot):
+ by_k={}
+ for i in gex_items:
+  if i[5]<=GEX_WALL_DAYS:by_k[i[0]]=by_k.get(i[0],0.0)+_gv(i,spot)
+ up={k:v for k,v in by_k.items() if k>=spot and v>0};dn={k:v for k,v in by_k.items() if k<=spot and v<0}
+ return (max(up.items(),key=lambda x:x[1]) if up else None),(min(dn.items(),key=lambda x:x[1]) if dn else None)
+def _fmt_wall(label,w):
+ if w is None:return f"{label}: n/a"
+ return f"{label}: {w[0]:,.0f} {'+' if w[1]>=0 else '-'}${abs(w[1])/1e6:.2f}M"
+def _calc_gex_metrics(gex_items,spot):
+ if not gex_items:return None,None,None
+ tot,st7=_net_gex(gex_items,spot);grid=np.linspace(spot*0.75,spot*1.25,61);vals=[_net_gex(gex_items,s)[0] for s in grid];flips=[]
+ for i in range(len(grid)-1):
+  if vals[i]*vals[i+1]<=0 and vals[i+1]!=vals[i]:flips.append(float(grid[i]-vals[i]*(grid[i+1]-grid[i])/(vals[i+1]-vals[i])))
+ return tot,st7,(min(flips,key=lambda x:abs(x-spot)) if flips else None)
+def _pick_expiries(mk):
+ if len(mk)<=MAX_EXPIRIES:return mk
+ short=[m for m in mk if m[2]<2.8];mid=[m for m in mk if m[2]>=2.8];picked=[]
+ if short:picked.append(short[0])
+ if mid:picked.append(mid[0])
+ for m in mk:
+  if len(picked)>=MAX_EXPIRIES:break
+  if m not in picked:picked.append(m)
+ picked.sort(key=lambda x:x[2]);return picked
+def _opt_fee(spot,px):return min(spot*(OPTIONS_FEE_PCT/100.0),0.125*max(px,0.0))
+def _exact_st(mc,spot_px,days):
+ days=float(days);n=mc["logp"].shape[0]
+ if days<=0:return np.full(n,spot_px,dtype=float)
+ log_s=math.log(spot_px);full=int(math.floor(days));frac=days-full
+ if full<=0:return spot_px*np.exp((mc["logp"][:,0]-log_s)*math.sqrt(max(frac,0.0)))
+ base=mc["logp"][:,min(full,MC_DAYS)-1]-log_s
+ if frac<=1e-12 or full>=MC_DAYS:return spot_px*np.exp(base)
+ step=mc["logp"][:,full]-mc["logp"][:,full-1];return spot_px*np.exp(base+step*math.sqrt(frac))
+def _term_garch_ann(mc,days):
+ vp=mc.get("var_path");days=max(float(days),1e-6)
+ if vp is None or len(vp)==0:return mc["sigma"]*math.sqrt(365.0)*100.0
+ full=int(math.floor(days));frac=days-full
+ if full>=len(vp):full=len(vp)-1;frac=0.0
+ iv=float(np.sum(vp[:full])+frac*vp[min(full,len(vp)-1)]);return math.sqrt(max(iv,1e-12)/days*365.0)*100.0
+def _calibrated(st,hz,bear):
+ n=len(st);srt=np.sort(st);wt=np.full(n,1.0/n)
+ try:
+  if os.path.exists(CALIB_PATH):
+   with open(CALIB_PATH,encoding="utf-8") as fh:g=np.asarray(json.load(fh)["bear" if bear else "bull"][str(hz)],dtype=float)
+   if len(g)>=2:
+    g=np.maximum.accumulate(g);cdf=np.interp(np.arange(n+1)/n,np.linspace(0.0,1.0,len(g)),g);w=np.clip(np.diff(cdf),0.0,None)
+    if w.sum()>0:wt=w/w.sum()
+ except Exception as exc:log.warning("calib no disponible: %s",exc)
+ return srt,wt
+def _near_strike(chain,d,cp,target):
+ ks=[k for (e,k,c) in chain if e==d and c==cp];return min(ks,key=lambda x:abs(x-target)) if ks else None
+def _px(chain,d,k,cp,side):
+ q=chain.get((d,k,cp))
+ if not q:return None
+ return q[1] if side=="buy" else q[0]
+def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos):
+ rows=[];q=OPTIONS_QTY
+ def add_cr(name,legs,cr_raw,w,pnl_gross,fees):
+  cr_net=cr_raw-fees;risk=w-cr_net
+  if cr_net<=0 or risk<=0:return
+  pnl=pnl_gross-fees;ev=float((pnl*wt).sum())
+  rows.append({"name":name,"legs":legs,"l1":f"Credit ${cr_net*q:.2f} | Risk ${risk*q:.2f}","rr":cr_net/risk,"win":float(((pnl>0)*wt).sum())*100.0,"ev":ev*q,"roi":ev/risk*100.0})
+ if ctx["mode"]=="bull_put":
+  k1=_near_strike(chain,d,"P",spot*(1.0-0.5*sig));k2=_near_strike(chain,d,"P",spot*(1.0-1.0*sig))
+  if k1 and k2 and k1>k2:
+   s,b=_px(chain,d,k1,"P","sell"),_px(chain,d,k2,"P","buy")
+   if s and b and s>b:
+    f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(k1-srt,0.0,k1-k2)
+    add_cr("Put Spread (Bull)",[f"Buy  Put : {k2:,.0f}",f"Sell Put : {k1:,.0f}"],s-b,k1-k2,pnl,f)
+ if ctx["mode"]=="bear_call" and not (days<1.8 and (regime=="High" or not gex_pos)):
+  k1=_near_strike(chain,d,"C",spot*(1.0+0.5*sig));k2=_near_strike(chain,d,"C",spot*(1.0+1.0*sig))
+  if k1 and k2 and k2>k1:
+   s,b=_px(chain,d,k1,"C","sell"),_px(chain,d,k2,"C","buy")
+   if s and b and s>b:
+    f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(srt-k1,0.0,k2-k1)
+    add_cr("Call Spread (Bear)",[f"Buy  Call: {k2:,.0f}",f"Sell Call: {k1:,.0f}"],s-b,k2-k1,pnl,f)
+ if days>=2.5:
+  p1=_near_strike(chain,d,"P",spot*(1.0-sig));p2=_near_strike(chain,d,"P",spot*(1.0-1.5*sig))
+  c1=_near_strike(chain,d,"C",spot*(1.0+sig));c2=_near_strike(chain,d,"C",spot*(1.0+1.5*sig))
+  if None not in (p1,p2,c1,c2) and p1>p2 and c2>c1:
+   bp,sp=_px(chain,d,p2,"P","buy"),_px(chain,d,p1,"P","sell");sc,bc=_px(chain,d,c1,"C","sell"),_px(chain,d,c2,"C","buy")
+   if all((bp,sp,sc,bc)) and sp>bp and sc>bc:
+    f=sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(p1-p2,c2-c1)
+    pnl=cr-np.clip(p1-srt,0.0,p1-p2)-np.clip(srt-c1,0.0,c2-c1)
+    add_cr("Iron Condor",[f"Buy  Put : {p2:,.0f}",f"Sell Put : {p1:,.0f}",f"Sell Call: {c1:,.0f}",f"Buy  Call: {c2:,.0f}"],cr,w,pnl,f)
+ return rows
+def _best_bear_put(chain,d,srt,wt,spot):
+ w=OPTIONS_WIDTH;best=None
+ for (e,k,c),(_bid,ask) in chain.items():
+  if e!=d or c!="P" or ask is None:continue
+  sh=chain.get((e,k-w,"P"))
+  if not sh or sh[0] is None:continue
+  cost=ask-sh[0]+_opt_fee(spot,ask)+_opt_fee(spot,sh[0])
+  if cost<=0 or cost>w*OPTIONS_MAX_DEBIT_PCT/100.0:continue
+  pay=np.clip(k-srt,0.0,w);ev=float((pay*wt).sum())-cost;roi=ev/cost*100.0;p_win=float(((pay>cost)*wt).sum())*100.0
+  if p_win<OPTIONS_MIN_PWIN:continue
+  if best is None or roi>best["roi"]:best={"long":k,"short":k-w,"cost":cost,"ev":ev,"roi":roi,"p_win":p_win}
+ return best
+def _expiry_lines(ctx,mc,chain,m,spot,garch_ann,regime,gex_pos):
+ iv,exp,days=m;hz=int(min(MC_DAYS,max(1,round(days))));d=exp.date();vrp=round(iv-_term_garch_ann(mc,days),1)
+ sig=(iv/100.0)*math.sqrt(days/365.0);st=_exact_st(mc,spot,days);bear_ctx=ctx["mode"]=="bear_call"
+ srt,wt=_calibrated(st,min(5,hz),bear_ctx);q=OPTIONS_QTY;rows=[]
+ if vrp>=OPTIONS_MIN_VRP_CREDIT:rows+=_credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos)
+ if vrp<=OPTIONS_MAX_VRP_DEBIT and bear_ctx:
+  bd=_best_bear_put(chain,d,srt,wt,spot)
+  if bd:
+   cost=bd["cost"];gain=OPTIONS_WIDTH-cost
+   rows.append({"name":"Put Spread (Bear Debit)","legs":[f"Buy  Put : {bd['long']:,.0f}",f"Sell Put : {bd['short']:,.0f}"],"l1":f"Risk ${cost*q:.2f} | Max Gain ${gain*q:.2f}","rr":gain/cost,"win":bd["p_win"],"ev":bd["ev"]*q,"roi":bd["roi"]})
+ exp_tag=exp.strftime("%m-%d");out=["",f"Exp {exp_tag} ({days:.1f}d) | IV {iv:.1f}% ({vrp:+.1f}%)"]
+ if OPTIONS_MAX_VRP_DEBIT<vrp<OPTIONS_MIN_VRP_CREDIT:out.append("🔴 NO TRADE (VRP neutral)");return out,0,exp_tag
+ rows=[r for r in rows if r["roi"]>=OPTIONS_MIN_ROI_PCT];rows.sort(key=lambda r:r["roi"],reverse=True);rows=rows[:MAX_SHOW]
+ if not rows:out.append(f"🔴 NO TRADE (ROI < {OPTIONS_MIN_ROI_PCT:.0f}%)")
+ for i,r in enumerate(rows):
+  if i:out.append("")
+  out.append(f"🟢 TRADE: {r['name']}");out+=r["legs"];out.append(r["l1"]);out.append(f"R:R 1:{r['rr']:.2f} | Win {r['win']:.0f}%");out.append(f"EV ${r['ev']:+.2f} (ROI {r['roi']:+.0f}%)")
+ return out,len(rows),exp_tag
+def build_options_block(ctx,live_spot,mc,garch_ann):
+ chain,mk,gex_items,iv_30d=fetch_deribit_snapshot(live_spot);regime,dvol,pct=fetch_dvol_regime(mc.get("garch_hist"),iv_30d)
+ tot_gex,st7_gex,flip=_calc_gex_metrics(gex_items,live_spot);gex_pos=True if st7_gex is None else (st7_gex>=0.0)
+ call_w,put_w=_gex_walls(gex_items,live_spot);reg_txt=f"GARCH {garch_ann:.1f}% | DVOL "
+ if dvol is not None and pct is not None:reg_txt+=f"{dvol:.1f} (P{pct:.0f} {regime})"
+ elif dvol is not None:reg_txt+=f"{dvol:.1f} ({regime})"
+ else:reg_txt+=regime
+ gex_txt="GEX 2d: n/a"
+ if st7_gex is not None:gex_txt=f"GEX 2d: {'🟢' if gex_pos else '🔴'} ${st7_gex/1e6:+.2f}M {'CONTAIN (+)' if gex_pos else 'AMPLIFY (-)'}"
+ gamma_lines=["GAMMA GEX",SEP,f"Spot: {live_spot:,.0f}",f"Flip: {flip:,.0f}" if flip else "Flip: n/a",_fmt_wall("Call OI",call_w),_fmt_wall("Put OI",put_w),gex_txt]
+ lines=["",f"OPTIONS (1-7d | Cross | {OPTIONS_QTY:.2f} BTC)",SEP];total_trades,first_tag=0,""
+ if mk and chain:
+  for idx,m in enumerate(_pick_expiries(mk)):
+   e_lines,cnt,tag=_expiry_lines(ctx,mc,chain,m,live_spot,garch_ann,regime,gex_pos)
+   if idx==0 and e_lines and e_lines[0]=="":e_lines=e_lines[1:]
+   lines+=e_lines
+   if cnt>0 and not first_tag:first_tag=tag
+   total_trades+=cnt
+ else:lines.append("🔴 NO TRADE (Data unavailable)")
+ return gamma_lines,reg_txt,lines,total_trades,first_tag
+def build_message():
+ now=datetime.now(timezone.utc);today_start=now.replace(hour=0,minute=0,second=0,microsecond=0);rows=get_daily_rows(today_start)
+ c=rows[-1];signal_day=c["start"]+timedelta(days=1)
+ if signal_day!=today_start:raise SignalError(f"Vela desfasada: {c['start'].date()} vs {today_start.date()}")
+ rng=c["high"]-c["low"]
+ if rng<=0:raise SignalError("Rango de vela es 0")
+ o,close=c["open"],c["close"];live_spot=fetch_live_spot(close);stamp=format_ny(now);body=abs(close-o)/rng*100.0
+ in_win,next_h=in_pre_halving(signal_day);ciclo_tag="Pre-Halving" if in_win else "Standard"
+ closes=[x["close"] for x in rows];sma=sum(closes[-SMA_LEN:])/SMA_LEN;regime_ok=close>sma
+ reg_line="Close > SMA50" if regime_ok else "Close < SMA50";trail_5d=min(x["low"] for x in rows[-TRAIL_DAYS:])
+ mc=monte_carlo(closes,live_spot,seed=int(today_start.timestamp())//86400);sigma_1d=mc["sigma"];garch_ann=sigma_1d*math.sqrt(365.0)*100.0
+ spot_head=["","SPOT (1x)",SEP]
+ if USE_HALVING and not in_win:
+  det=f"Out of window | {reg_line}";spot_lines=spot_head+[det,"🔴 NO TRADE"];ctx={"mode":"wait","signal":"NO TRADE","detail":det}
+ elif not regime_ok:
+  det=f"Bearish regime ({reg_line})";spot_lines=spot_head+[det,"🔴 NO TRADE"];ctx={"mode":"bear_call","signal":"BEARISH","detail":det}
+ elif close<o:
+  det=f"Bearish candle ({body:.0f}%)";spot_lines=spot_head+[det,"🔴 NO TRADE"];ctx={"mode":"bear_call","signal":"BEARISH","detail":det}
+ elif body>=BODY_FILTER:
+  det=f"Directional ({body:.0f}%)";spot_lines=spot_head+[det,"🔴 NO TRADE"];ctx={"mode":"bull_put","signal":"BULLISH","detail":det}
+ else:
+  trigger=close+TRIGGER_MULT*rng;stop=trigger-STOP_GARCH_MULT*sigma_1d*close
+  if trigger<=0 or stop<=0 or trigger<=stop:raise SignalError(f"Niveles invalidos: trigger={trigger} stop={stop}")
+  risk_abs=trigger-stop;tp=trigger+TP_MULT*risk_abs;risk=risk_abs/trigger*100.0;size=min(RISK_PCT/(risk/100.0),MAX_SIZE_PCT);eff_risk=size*(risk/100.0)
+  spot_lines=spot_head+[f"Compression ({body:.0f}%) | {ciclo_tag}","🟢 TRADE: LONG (Spot 1x)",f"Trigger:    {trigger:,.0f}",f"Stop (2s):  {stop:,.0f}",f"TP 7R:      {tp:,.0f}",f"Dist. Stop: {risk:.1f}%","EXIT:",f"Trail 5d:   {trail_5d:,.0f}",f"Size: {size:.0f}% (Risk {eff_risk:.1f}%)"]
+  ctx={"mode":"bull_put","signal":"LONG","detail":f"Compression ({body:.0f}%) | {reg_line}"}
+ gamma_lines,reg_txt,opt_lines,opt_cnt,opt_tag=build_options_block(ctx,live_spot,mc,garch_ann)
+ spot_ok=ctx["signal"]=="LONG";spot_sum="SPOT 🟢 LONG" if spot_ok else "SPOT 🔴"
+ if opt_cnt==0:opt_sum="OPTIONS 🔴 NO TRADE"
+ elif opt_cnt==1:opt_sum=f"OPTIONS 🟢 1 Trade ({opt_tag})" if not spot_ok else "OPTIONS 🟢 1 Trade"
+ else:opt_sum=f"OPTIONS 🟢 {opt_cnt} Trades"
+ head=["🟧 BITCOIN v6.0",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
+ return mono(head+spot_lines+opt_lines),f"{ctx['mode']}|opt={opt_cnt}"
+def _split_html(text,limit=4000):
+ if len(text)<=limit:return [text]
+ parts=[];cur=[]
+ for line in text.split("\n"):
+  if len("\n".join(cur+[line]))>limit and cur:parts.append("\n".join(cur));cur=[line]
+  else:cur.append(line)
+ if cur:parts.append("\n".join(cur))
+ return parts
+def send_telegram(text):
+ token=os.environ["TELEGRAM_TOKEN"];chat_id=os.environ["TELEGRAM_CHANNEL"]
+ for part in _split_html(text):
+  r=http("POST",f"https://api.telegram.org/bot{token}/sendMessage",data={"chat_id":chat_id,"text":part,"parse_mode":"HTML","disable_web_page_preview":"true"})
+  if not r.json().get("ok"):raise SignalError(f"Telegram respondio: {r.text[:200]}")
+def main():
+ load_env()
+ for var in ("TELEGRAM_TOKEN","TELEGRAM_CHANNEL"):
+  if not os.environ.get(var):log.error("Falta %s en .env",var);sys.exit(f"[ERROR] Falta {var} en .env")
+ try:
+  message,status=build_message();log.info("v6.0 Longitud mensaje: %d chars",len(message));send_telegram(message)
+  log.info("v6.0 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
+ except Exception as exc:log.exception("v6.0 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
+if __name__=="__main__":main()
