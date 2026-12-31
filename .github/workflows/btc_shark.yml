@@ -1,0 +1,28 @@
+name: BTC Shark
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install numpy requests
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            garch_params.json
+            garch_historial.csv
+            dvol_hist.json
+          key: btc-shark-state-${{ github.run_id }}
+          restore-keys: btc-shark-state-
+
+      - name: Ejecutar BTC Shark
+        run: python btc_shark_bot
