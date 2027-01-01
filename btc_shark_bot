@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-# btc_shark_v6.3.py (GitHub - Token manual)
+# btc_shark_v6.6.py (Colab .env + GitHub manual)
 # BTCUSDT Spot 1x + Opciones 1-7d (Live Spot + GJR-GARCH Student-t + FHS + VRP + GEX + Shock >=2s)
+# v6.6: USE_HALVING=False (revertido - backtest v3.0 valido sin filtro halving, display solo informativo)
+#       OPTIONS_MIN_ROI_PCT=0.0 (test) + DIAGNOSTIC=True (log a btc_shark.log, Telegram intacto)
+#       Hereda v6.4: load_env overwrite, dead code removed, FEE_CLOSE_MULT
 
 import csv,json,logging,math,os,sys,time
 from datetime import datetime,timezone,timedelta
@@ -8,14 +11,20 @@ import numpy as np,requests
 try:BASE_DIR=os.path.dirname(os.path.abspath(__file__))
 except NameError:BASE_DIR=os.getcwd()
 P=lambda n:os.path.join(BASE_DIR,n)
-LOG_PATH=P("btc_shark.log");PARAM_PATH=P("garch_params.json");HIST_PATH=P("garch_historial.csv");CALIB_PATH=P("calib.json");DVOL_PATH=P("dvol_hist.json")
+ENV_PATH=P(".env");LOG_PATH=P("btc_shark.log");PARAM_PATH=P("garch_params.json");HIST_PATH=P("garch_historial.csv");CALIB_PATH=P("calib.json");DVOL_PATH=P("dvol_hist.json")
 SEP="--------------------"
-BODY_FILTER=60.0;TRIGGER_MULT=0.75;STOP_GARCH_MULT=2.0;TP_MULT=7.0;TRAIL_DAYS=5;SMA_LEN=50;PRE_D=500;USE_HALVING=False
+# === TUNABLES (v6.6: ajustar aqui) ===
+OPTIONS_MIN_ROI_PCT=0.0  # v6.6: filtro presentacion ROI. 0.0=fiel al backtest (muestra edge>0). Testing=0. Produccion=0.0 o 5.0
+DIAGNOSTIC=True  # v6.6: log detallado a btc_shark.log. Telegram NO se modifica
+USE_HALVING=False  # v6.6: REVERTIDO a False. Backtest v3.0 (95 trades, PF 3.16) valido sin filtro halving. Solo display.
+# === FIN TUNABLES ===
+BODY_FILTER=60.0;TRIGGER_MULT=0.75;STOP_GARCH_MULT=2.0;TP_MULT=7.0;TRAIL_DAYS=5;SMA_LEN=50;PRE_D=500
 RISK_PCT=2.0;MAX_SIZE_PCT=100.0;MC_RUNS=10000;MC_DAYS=7;MLE_LOOKBACK=1000;MC_LOOKBACK=500;PERSIST_MIN=0.75
 GARCH_A,GARCH_B,GARCH_G,GARCH_NU=0.05,0.90,0.04,4.0
-PARAM_DAYS=7;OPTIONS_QTY=0.01;OPTIONS_WIDTH=1500;OPTIONS_MAX_DEBIT_PCT=55.0;OPTIONS_MIN_ROI_PCT=5.0;OPTIONS_MIN_PWIN=35.0
-OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-3.0;OPTIONS_FEE_PCT=0.03;OPTIONS_FEE_CAP_PCT=7.0;SHOCK_Z_MIN=2.0
-MAX_EXPIRIES=6;MAX_SHOW=2;GEX_WALL_DAYS=2.5
+PARAM_DAYS=7;OPTIONS_QTY=0.01;OPTIONS_WIDTH=1500;OPTIONS_MAX_DEBIT_PCT=55.0;OPTIONS_MIN_PWIN=35.0
+OPTIONS_FEE_PCT=0.03;OPTIONS_FEE_CAP_PCT=7.0
+FEE_CLOSE_MULT=1.0  # v6.4: 1.0=hold-to-expiry (no close fees), 2.0=conservador round-trip
+MAX_EXPIRIES=6;MAX_SHOW=2;GEX_WALL_DAYS=2.5;CALIB_MAX_HZ=5
 CONDOR_WINDOWS=((3.0,5.0),(6.0,8.0));BEAR_WINDOW=(3.0,4.0);FLY_WINDOW=(1.0,3.0);FLY_Z_MIN=1.0;BULL_WINDOW=(7.0,8.0);BULL_VRP_MIN=3.0
 HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
 TELEGRAM_TOKEN="9092933027:AAGFua_6Z7ieT6XcE1l_ib5EXRP3zdCPlvw"
@@ -24,7 +33,15 @@ BINANCE_HOSTS=["https://data-api.binance.vision","https://api.binance.com"]
 logging.Formatter.converter=time.gmtime
 logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
 log=logging.getLogger("btc_shark")
+def _diag(msg):
+ if DIAGNOSTIC:log.info("[DIAG] %s",msg)
 class SignalError(Exception):pass
+def load_env(path=ENV_PATH):
+ if not os.path.exists(path):return
+ for line in open(path,encoding="utf-8"):
+  line=line.strip()
+  if not line or line[0]=="#" or "=" not in line:continue
+  k,v=line.split("=",1);os.environ[k.strip()]=v.strip().strip('"').strip("'")
 def esc(s):return str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
 def mono(lines):return "\n".join(f"<code>{esc(l)}</code>" if l.strip() else "" for l in lines)
 def ny_tz(d):
@@ -159,11 +176,13 @@ def load_params(closes):
  try:
   with open(PARAM_PATH,encoding="utf-8") as fh:saved=json.load(fh)
   age=(datetime.now(timezone.utc).date()-datetime.strptime(saved["date"],"%Y-%m-%d").date()).days
-  if saved.get("model")=="gjr_t" and saved.get("ok") and age<PARAM_DAYS:return saved["a"],saved["b"],saved["g"],saved["nu"],saved["p_neg"],lr
+  if saved.get("model")=="gjr_t" and saved.get("ok") and age<PARAM_DAYS:
+   _diag(f"GARCH params LOADED from cache (age={age}d)");return saved["a"],saved["b"],saved["g"],saved["nu"],saved["p_neg"],lr
  except Exception:pass
  try:
   a,b,g,nu,p_neg=fit_gjr_t(r_raw,lr);dump(True,a,b,g,nu,p_neg)
   append_hist(today_str,"AJUSTE REAL (MLE-T)",a,b,g,a+b+g*p_neg)
+  _diag(f"GARCH params FRESH FIT a={a:.4f} b={b:.4f} g={g:.4f} nu={nu:.2f} pers={a+b+g*p_neg:.3f}")
   return a,b,g,nu,p_neg,lr
  except Exception as exc:
   log.error("Ajuste MLE-T fallido: %s",exc)
@@ -171,6 +190,7 @@ def load_params(closes):
   else:a,b,g,nu,p_neg=GARCH_A,GARCH_B,GARCH_G,GARCH_NU,0.50;origen="RESPALDO FIJO"
   try:dump(False,a,b,g,nu,p_neg);append_hist(today_str,origen,a,b,g,a+b+g*p_neg)
   except Exception:pass
+  _diag(f"GARCH params FALLBACK ({origen})")
   return a,b,g,nu,p_neg,lr
 def garch_series(closes,a,b,g,p_neg,lr):
  cl=np.asarray(closes[-MLE_LOOKBACK-1:],dtype=float)
@@ -263,6 +283,7 @@ def fetch_deribit_snapshot(spot):
   for exp in sorted(groups):
    atm=min(groups[exp],key=lambda x:abs(x[0]-spot));mk.append((round(atm[1],1),exp,atm[2]))
   iv_30d=min(iv30_cands,key=lambda x:x[0])[1] if iv30_cands else None
+  _diag(f"Deribit snapshot: chain={len(chain)} expiries={len(mk)} gex_items={len(gex_items)} iv30d={iv_30d}")
   return chain,mk,gex_items,iv_30d
  except Exception as exc:
   log.warning("Deribit snapshot no disponible: %s",exc);return {},[],[],None
@@ -294,7 +315,9 @@ def _pick_expiries(mk,ctx,is_shock):
   if any(_in(days,w) for w in CONDOR_WINDOWS):return True
   if is_shock and _in(days,FLY_WINDOW):return True
   return ctx["mode"]=="bull_put" and _in(days,BULL_WINDOW)
- return sorted([m for m in mk if ok(m[2])],key=lambda x:x[2])[:MAX_EXPIRIES]
+ picked=sorted([m for m in mk if ok(m[2])],key=lambda x:x[2])[:MAX_EXPIRIES]
+ _diag(f"_pick_expiries mode={ctx['mode']} shock={is_shock} mk={len(mk)} picked={len(picked)} days={[round(m[2],1) for m in picked]}")
+ return picked
 def _opt_fee(spot,px):return min(spot*(OPTIONS_FEE_PCT/100.0),(OPTIONS_FEE_CAP_PCT/100.0)*max(px,0.0))
 def _exact_st(mc,spot_px,days):
  days=float(days);n=mc["logp"].shape[0]
@@ -311,14 +334,18 @@ def _term_garch_ann(mc,days):
  if full>=len(vp):full=len(vp)-1;frac=0.0
  iv=float(np.sum(vp[:full])+frac*vp[min(full,len(vp)-1)]);return math.sqrt(max(iv,1e-12)/days*365.0)*100.0
 def _calibrated(st,hz,bear):
- n=len(st);srt=np.sort(st);wt=np.full(n,1.0/n)
+ n=len(st);srt=np.sort(st);wt=np.full(n,1.0/n);tag=f"calib ({'bear' if bear else 'bull'} hz={hz})"
  try:
   if os.path.exists(CALIB_PATH):
    with open(CALIB_PATH,encoding="utf-8") as fh:g=np.asarray(json.load(fh)["bear" if bear else "bull"][str(hz)],dtype=float)
    if len(g)>=2:
     g=np.maximum.accumulate(g);cdf=np.interp(np.arange(n+1)/n,np.linspace(0.0,1.0,len(g)),g);w=np.clip(np.diff(cdf),0.0,None)
     if w.sum()>0:wt=w/w.sum()
- except Exception as exc:log.warning("calib no disponible: %s",exc)
+    _diag(f"{tag} -> LOADED (len={len(g)}, sum_w={w.sum():.3f})")
+   else:_diag(f"{tag} -> INVALID len={len(g)} -> uniform")
+  else:_diag(f"{tag} -> FILE MISSING -> uniform (subir calib.json a Colab para calibrar)")
+ except Exception as exc:
+  log.warning("calib no disponible: %s",exc);_diag(f"{tag} -> ERROR -> uniform: {exc}")
  return srt,wt
 def _near_strike(chain,d,cp,target):
  ks=[k for (e,k,c) in chain if e==d and c==cp];return min(ks,key=lambda x:abs(x-target)) if ks else None
@@ -327,26 +354,40 @@ def _px(chain,d,k,cp,side):
  if not q:return None
  return q[1] if side=="buy" else q[0]
 def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp):
- rows=[];q=OPTIONS_QTY
+ # v6.6: diagnostic logging activo (DIAGNOSTIC=True). Telegram intacto.
+ # VRP scope: SOLO Bull Put. GEX: SOLO informativo. IC: siempre 0.75/1.25.
+ rows=[];q=OPTIONS_QTY;tag=f"Exp {d} {days:.1f}d"
+ _diag(f"{tag} mode={ctx['mode']} vrp={vrp:+.1f} shock={is_shock} gex_pos={gex_pos}")
  def add_cr(name,legs,cr_raw,w,pnl_gross,fees):
   cr_net=cr_raw-fees;risk=w-cr_net
-  if cr_net<=0 or risk<=0:return
-  pnl=pnl_gross-fees;ev=float((pnl*wt).sum())
-  rows.append({"name":name,"legs":legs,"l1":f"Credit ${cr_net*q:.2f} | Risk ${risk*q:.2f}","rr":cr_net/risk,"win":float(((pnl>0)*wt).sum())*100.0,"ev":ev*q,"roi":ev/risk*100.0})
+  if cr_net<=0 or risk<=0:
+   _diag(f"{tag} {name} -> SKIP cr_net={cr_net:.2f} risk={risk:.2f} (fees={fees:.2f})")
+   return
+  pnl=pnl_gross-fees;ev=float((pnl*wt).sum());win=float(((pnl>0)*wt).sum())*100.0;roi=ev/risk*100.0
+  _diag(f"{tag} {name} -> EVAL cr_net={cr_net:.2f} risk={risk:.2f} win={win:.1f}% ev={ev:+.2f} roi={roi:+.1f}% (min={OPTIONS_MIN_ROI_PCT})")
+  rows.append({"name":name,"legs":legs,"l1":f"Credit ${cr_net*q:.2f} | Risk ${risk*q:.2f}","rr":cr_net/risk,"win":win,"ev":ev*q,"roi":roi})
  if ctx["mode"]=="bull_put" and _in(days,BULL_WINDOW) and vrp>=BULL_VRP_MIN:
   k1=_near_strike(chain,d,"P",spot*(1.0-1.0*sig));k2=_near_strike(chain,d,"P",spot*(1.0-1.5*sig))
   if k1 and k2 and k1>k2:
    s,b=_px(chain,d,k1,"P","sell"),_px(chain,d,k2,"P","buy")
    if s and b and s>b:
-    f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(k1-srt,0.0,k1-k2)
+    f=FEE_CLOSE_MULT*(_opt_fee(spot,s)+_opt_fee(spot,b));pnl=(s-b)-np.clip(k1-srt,0.0,k1-k2)
     add_cr("Put Spread (Bull)",[f"Buy  Put : {k2:,.0f}",f"Sell Put : {k1:,.0f}"],s-b,k1-k2,pnl,f)
+   else:_diag(f"{tag} BullPut k1={k1} k2={k2} s={s} b={b} -> SKIP no_bid_or_spread")
+  else:_diag(f"{tag} BullPut k1={k1} k2={k2} -> SKIP no_strikes_or_order")
+ elif ctx["mode"]=="bull_put":
+  _diag(f"{tag} BullPut -> SKIP condition (in_win={_in(days,BULL_WINDOW)} vrp={vrp:+.1f} need>={BULL_VRP_MIN})")
  if ctx["mode"]=="bear_call" and _in(days,BEAR_WINDOW):
   k1=_near_strike(chain,d,"C",spot*(1.0+1.0*sig));k2=_near_strike(chain,d,"C",spot*(1.0+1.5*sig))
   if k1 and k2 and k2>k1:
    s,b=_px(chain,d,k1,"C","sell"),_px(chain,d,k2,"C","buy")
    if s and b and s>b:
-    f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(srt-k1,0.0,k2-k1)
+    f=FEE_CLOSE_MULT*(_opt_fee(spot,s)+_opt_fee(spot,b));pnl=(s-b)-np.clip(srt-k1,0.0,k2-k1)
     add_cr("Call Spread (Bear)",[f"Buy  Call: {k2:,.0f}",f"Sell Call: {k1:,.0f}"],s-b,k2-k1,pnl,f)
+   else:_diag(f"{tag} BearCall k1={k1} k2={k2} s={s} b={b} -> SKIP no_bid_or_spread")
+  else:_diag(f"{tag} BearCall k1={k1} k2={k2} -> SKIP no_strikes_or_order")
+ elif ctx["mode"]=="bear_call":
+  _diag(f"{tag} BearCall -> SKIP condition (in_win={_in(days,BEAR_WINDOW)})")
  if any(_in(days,w) for w in CONDOR_WINDOWS):
   m1,m2=0.75,1.25
   p1=_near_strike(chain,d,"P",spot*(1.0-m1*sig));p2=_near_strike(chain,d,"P",spot*(1.0-m2*sig))
@@ -354,9 +395,11 @@ def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp):
   if None not in (p1,p2,c1,c2) and p1>p2 and c2>c1:
    bp,sp=_px(chain,d,p2,"P","buy"),_px(chain,d,p1,"P","sell");sc,bc=_px(chain,d,c1,"C","sell"),_px(chain,d,c2,"C","buy")
    if all((bp,sp,sc,bc)) and sp>bp and sc>bc:
-    f=sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(p1-p2,c2-c1)
+    f=FEE_CLOSE_MULT*sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(p1-p2,c2-c1)
     pnl=cr-np.clip(p1-srt,0.0,p1-p2)-np.clip(srt-c1,0.0,c2-c1)
     add_cr("Iron Condor",[f"Buy  Put : {p2:,.0f}",f"Sell Put : {p1:,.0f}",f"Sell Call: {c1:,.0f}",f"Buy  Call: {c2:,.0f}"],cr,w,pnl,f)
+   else:_diag(f"{tag} IC p1={p1} p2={p2} c1={c1} c2={c2} bp={bp} sp={sp} sc={sc} bc={bc} -> SKIP no_bid_or_spread")
+  else:_diag(f"{tag} IC p1={p1} p2={p2} c1={c1} c2={c2} -> SKIP no_strikes_or_order")
  if is_shock and _in(days,FLY_WINDOW):
   k0_c=[k for (e,k,c) in chain if e==d and c=="C" and (e,k,"P") in chain]
   k0=min(k0_c,key=lambda x:abs(x-spot)) if k0_c else None
@@ -365,29 +408,23 @@ def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp):
    if kp and kc and kp<k0<kc:
     bp,sp=_px(chain,d,kp,"P","buy"),_px(chain,d,k0,"P","sell");sc,bc=_px(chain,d,k0,"C","sell"),_px(chain,d,kc,"C","buy")
     if all((bp,sp,sc,bc)) and sp>bp and sc>bc:
-     f=sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(k0-kp,kc-k0)
+     f=FEE_CLOSE_MULT*sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(k0-kp,kc-k0)
      pnl=cr-np.clip(k0-srt,0.0,k0-kp)-np.clip(srt-k0,0.0,kc-k0)
      add_cr("Iron Butterfly",[f"Buy  Put : {kp:,.0f}",f"Sell Put : {k0:,.0f}",f"Sell Call: {k0:,.0f}",f"Buy  Call: {kc:,.0f}"],cr,w,pnl,f)
+    else:_diag(f"{tag} Fly k0={k0} kp={kp} kc={kc} bp={bp} sp={sp} sc={sc} bc={bc} -> SKIP no_bid_or_spread")
+   else:_diag(f"{tag} Fly k0={k0} kp={kp} kc={kc} -> SKIP no_strikes_or_order")
+  else:_diag(f"{tag} Fly k0=None -> SKIP no_atm")
  return rows
-def _best_bear_put(chain,d,srt,wt,spot):
- w=OPTIONS_WIDTH;best=None
- for (e,k,c),(_bid,ask) in chain.items():
-  if e!=d or c!="P" or ask is None:continue
-  sh=chain.get((e,k-w,"P"))
-  if not sh or sh[0] is None:continue
-  cost=ask-sh[0]+_opt_fee(spot,ask)+_opt_fee(spot,sh[0])
-  if cost<=0 or cost>w*OPTIONS_MAX_DEBIT_PCT/100.0:continue
-  pay=np.clip(k-srt,0.0,w);ev=float((pay*wt).sum())-cost;roi=ev/cost*100.0;p_win=float(((pay>cost)*wt).sum())*100.0
-  if p_win<OPTIONS_MIN_PWIN:continue
-  if best is None or roi>best["roi"]:best={"long":k,"short":k-w,"cost":cost,"ev":ev,"roi":roi,"p_win":p_win}
- return best
 def _expiry_lines(ctx,mc,chain,m,spot,garch_ann,regime,gex_pos,is_shock):
  iv,exp,days=m;hz=int(min(MC_DAYS,max(1,round(days))));d=exp.date();vrp=round(iv-_term_garch_ann(mc,days),1)
  sig=(iv/100.0)*math.sqrt(days/365.0);st=_exact_st(mc,spot,days);bear_ctx=ctx["mode"]=="bear_call"
- srt,wt=_calibrated(st,min(5,hz),bear_ctx)
+ srt,wt=_calibrated(st,min(CALIB_MAX_HZ,hz),bear_ctx)
  rows=_credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp)
+ _diag(f"Exp {d} {days:.1f}d rows_raw={len(rows)} roi_filter={OPTIONS_MIN_ROI_PCT}")
+ for r in rows:_diag(f"  -> {r['name']}: roi={r['roi']:+.1f}% win={r['win']:.0f}% ev=${r['ev']:+.2f}")
  exp_tag=exp.strftime("%m-%d");out=["",f"Exp {exp_tag} ({days:.1f}d) | IV {iv:.1f}% ({vrp:+.1f}%)"]
  rows=[r for r in rows if r["roi"]>=OPTIONS_MIN_ROI_PCT];rows.sort(key=lambda r:r["roi"],reverse=True);rows=rows[:MAX_SHOW]
+ _diag(f"Exp {d} {days:.1f}d rows_after_filter={len(rows)}")
  if not rows:out.append(f"🔴 NO TRADE (ROI < {OPTIONS_MIN_ROI_PCT:.0f}%)")
  for i,r in enumerate(rows):
   if i:out.append("")
@@ -442,12 +479,13 @@ def build_message():
   risk_abs=trigger-stop;tp=trigger+TP_MULT*risk_abs;risk=risk_abs/trigger*100.0;size=min(RISK_PCT/(risk/100.0),MAX_SIZE_PCT);eff_risk=size*(risk/100.0)
   spot_lines=spot_head+[f"Compression ({body:.0f}%) | {ciclo_tag}","🟢 TRADE: LONG (Spot 1x)",f"Trigger:    {trigger:,.0f}",f"Stop (2s):  {stop:,.0f}",f"TP 7R:      {tp:,.0f}",f"Dist. Stop: {risk:.1f}%","EXIT:",f"Trail 5d:   {trail_5d:,.0f}",f"Size: {size:.0f}% (Risk {eff_risk:.1f}%)"]
   ctx={"mode":"bull_put","signal":"LONG","detail":f"Compression ({body:.0f}%) | {reg_line}"}
+ _diag(f"CTX: mode={ctx['mode']} signal={ctx['signal']} body={body:.1f}% close_o={'bearish' if close<o else 'bullish'} regime_ok={regime_ok} in_win={in_win} z_shock={z_shock:.2f}")
  gamma_lines,reg_txt,opt_lines,opt_cnt,opt_tag=build_options_block(ctx,live_spot,mc,garch_ann,z_shock)
  spot_ok=ctx["signal"]=="LONG";spot_sum="SPOT 🟢 LONG" if spot_ok else "SPOT 🔴"
  if opt_cnt==0:opt_sum="OPTIONS 🔴 NO TRADE"
  elif opt_cnt==1:opt_sum=f"OPTIONS 🟢 1 Trade ({opt_tag})" if not spot_ok else "OPTIONS 🟢 1 Trade"
  else:opt_sum=f"OPTIONS 🟢 {opt_cnt} Trades"
- head=["🟧 BITCOIN v6.3",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
+ head=["🟧 BITCOIN v6.6",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
  return mono(head+spot_lines+opt_lines),f"{ctx['mode']}|opt={opt_cnt}"
 def _split_html(text,limit=4000):
  if len(text)<=limit:return [text]
@@ -462,12 +500,14 @@ def send_telegram(text,token,chat_id):
   r=http("POST",f"https://api.telegram.org/bot{token}/sendMessage",data={"chat_id":chat_id,"text":part,"parse_mode":"HTML","disable_web_page_preview":"true"})
   if not r.json().get("ok"):raise SignalError(f"Telegram respondio: {r.text[:200]}")
 def main():
- token=TELEGRAM_TOKEN
- chat_id=TELEGRAM_CHANNEL
+ load_env()
+ log.info("[DIAG] v6.6 startup: ROI_filter=%.1f%% DIAGNOSTIC=%s CALIB=%s calib_exists=%s USE_HALVING=%s",OPTIONS_MIN_ROI_PCT,DIAGNOSTIC,CALIB_PATH,os.path.exists(CALIB_PATH),USE_HALVING)
+ token=os.environ.get("TELEGRAM_TOKEN") or TELEGRAM_TOKEN
+ chat_id=os.environ.get("TELEGRAM_CHANNEL") or TELEGRAM_CHANNEL
  if not token or "PEGA_AQUI" in token or not chat_id or "PEGA_AQUI" in chat_id:
-  log.error("Falta TELEGRAM_TOKEN o TELEGRAM_CHANNEL");sys.exit("[ERROR] Configura TELEGRAM_TOKEN y TELEGRAM_CHANNEL en el script")
+  log.error("Falta TELEGRAM_TOKEN o TELEGRAM_CHANNEL");sys.exit("[ERROR] Configura .env o TELEGRAM_TOKEN/TELEGRAM_CHANNEL en el script")
  try:
-  message,status=build_message();log.info("v6.3 Longitud mensaje: %d chars",len(message));send_telegram(message,token,chat_id)
-  log.info("v6.3 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
- except Exception as exc:log.exception("v6.3 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
+  message,status=build_message();log.info("v6.6 Longitud mensaje: %d chars",len(message));send_telegram(message,token,chat_id)
+  log.info("v6.6 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
+ except Exception as exc:log.exception("v6.6 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
 if __name__=="__main__":main()
