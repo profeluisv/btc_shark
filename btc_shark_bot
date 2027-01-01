@@ -19,7 +19,7 @@ MAX_EXPIRIES=6;MAX_SHOW=2;GEX_WALL_DAYS=2.5
 CONDOR_WINDOWS=((3.0,5.0),(6.0,8.0));BEAR_WINDOW=(3.0,4.0);FLY_WINDOW=(1.0,3.0);FLY_Z_MIN=1.0;BULL_WINDOW=(7.0,8.0);BULL_VRP_MIN=3.0
 HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
 TELEGRAM_TOKEN="9092933027:AAGFua_6Z7ieT6XcE1l_ib5EXRP3zdCPlvw"
-TELEGRAM_CHANNEL="btc_megalodon"
+TELEGRAM_CHANNEL="@btc_megalodon"
 BINANCE_HOSTS=["https://data-api.binance.vision","https://api.binance.com"]
 logging.Formatter.converter=time.gmtime
 logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
