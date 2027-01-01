@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# btc_shark_v6.2.py (GitHub - Token manual)
+# btc_shark_v6.3.py (GitHub - Token manual)
 # BTCUSDT Spot 1x + Opciones 1-7d (Live Spot + GJR-GARCH Student-t + FHS + VRP + GEX + Shock >=2s)
 
 import csv,json,logging,math,os,sys,time
@@ -15,10 +15,11 @@ RISK_PCT=2.0;MAX_SIZE_PCT=100.0;MC_RUNS=10000;MC_DAYS=7;MLE_LOOKBACK=1000;MC_LOO
 GARCH_A,GARCH_B,GARCH_G,GARCH_NU=0.05,0.90,0.04,4.0
 PARAM_DAYS=7;OPTIONS_QTY=0.01;OPTIONS_WIDTH=1500;OPTIONS_MAX_DEBIT_PCT=55.0;OPTIONS_MIN_ROI_PCT=5.0;OPTIONS_MIN_PWIN=35.0
 OPTIONS_MIN_VRP_CREDIT=3.0;OPTIONS_MAX_VRP_DEBIT=-3.0;OPTIONS_FEE_PCT=0.03;OPTIONS_FEE_CAP_PCT=7.0;SHOCK_Z_MIN=2.0
-MAX_EXPIRIES=2;MAX_SHOW=2;GEX_WALL_DAYS=2.5
+MAX_EXPIRIES=6;MAX_SHOW=2;GEX_WALL_DAYS=2.5
+CONDOR_WINDOWS=((3.0,5.0),(6.0,8.0));BEAR_WINDOW=(3.0,4.0);FLY_WINDOW=(1.0,3.0);FLY_Z_MIN=1.0;BULL_WINDOW=(7.0,8.0);BULL_VRP_MIN=3.0
 HALVINGS=["2020-05-11","2024-04-20","2028-04-20"]
 TELEGRAM_TOKEN="9092933027:AAGFua_6Z7ieT6XcE1l_ib5EXRP3zdCPlvw"
-TELEGRAM_CHANNEL="@btc_megalodon"
+TELEGRAM_CHANNEL="btc_megalodon"
 BINANCE_HOSTS=["https://data-api.binance.vision","https://api.binance.com"]
 logging.Formatter.converter=time.gmtime
 logging.basicConfig(filename=LOG_PATH,level=logging.INFO,format="%(asctime)s UTC [%(levelname)s] %(message)s")
@@ -255,7 +256,7 @@ def fetch_deribit_snapshot(spot):
    if days<=0.05 or iv<=0:continue
    bid,ask=t.get("bid_price"),t.get("ask_price")
    chain[(exp.date(),k,cp)]=(float(bid)*und if bid else None,float(ask)*und if ask else None)
-   if 1.0<=days<=7.0:groups.setdefault(exp,[]).append((k,iv,days))
+   if 1.0<=days<8.0:groups.setdefault(exp,[]).append((k,iv,days))
    if 20.0<=days<=45.0:iv30_cands.append((abs(days-30.0)+abs(k-spot)/max(spot,1.0)*100.0,iv))
    if oi>0:gex_items.append((k,cp,iv/100.0,days/365.0,oi,days))
   mk=[]
@@ -287,15 +288,13 @@ def _calc_gex_metrics(gex_items,spot):
  for i in range(len(grid)-1):
   if vals[i]*vals[i+1]<=0 and vals[i+1]!=vals[i]:flips.append(float(grid[i]-vals[i]*(grid[i+1]-grid[i])/(vals[i+1]-vals[i])))
  return tot,st7,(min(flips,key=lambda x:abs(x-spot)) if flips else None)
-def _pick_expiries(mk):
- if len(mk)<=MAX_EXPIRIES:return mk
- short=[m for m in mk if m[2]<3.5];weekly=[m for m in mk if m[2]>=3.5];picked=[]
- if short:picked.append(min(short,key=lambda m:abs(m[2]-2.0)))
- if weekly:picked.append(min(weekly,key=lambda m:abs(m[2]-6.0)))
- for m in mk:
-  if len(picked)>=MAX_EXPIRIES:break
-  if m not in picked:picked.append(m)
- picked.sort(key=lambda x:x[2]);return picked
+def _in(days,w):return w[0]<=days<w[1]
+def _pick_expiries(mk,ctx,is_shock):
+ def ok(days):
+  if any(_in(days,w) for w in CONDOR_WINDOWS):return True
+  if is_shock and _in(days,FLY_WINDOW):return True
+  return ctx["mode"]=="bull_put" and _in(days,BULL_WINDOW)
+ return sorted([m for m in mk if ok(m[2])],key=lambda x:x[2])[:MAX_EXPIRIES]
 def _opt_fee(spot,px):return min(spot*(OPTIONS_FEE_PCT/100.0),(OPTIONS_FEE_CAP_PCT/100.0)*max(px,0.0))
 def _exact_st(mc,spot_px,days):
  days=float(days);n=mc["logp"].shape[0]
@@ -327,29 +326,29 @@ def _px(chain,d,k,cp,side):
  q=chain.get((d,k,cp))
  if not q:return None
  return q[1] if side=="buy" else q[0]
-def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock):
+def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp):
  rows=[];q=OPTIONS_QTY
  def add_cr(name,legs,cr_raw,w,pnl_gross,fees):
   cr_net=cr_raw-fees;risk=w-cr_net
   if cr_net<=0 or risk<=0:return
   pnl=pnl_gross-fees;ev=float((pnl*wt).sum())
   rows.append({"name":name,"legs":legs,"l1":f"Credit ${cr_net*q:.2f} | Risk ${risk*q:.2f}","rr":cr_net/risk,"win":float(((pnl>0)*wt).sum())*100.0,"ev":ev*q,"roi":ev/risk*100.0})
- if ctx["mode"]=="bull_put":
+ if ctx["mode"]=="bull_put" and _in(days,BULL_WINDOW) and vrp>=BULL_VRP_MIN:
   k1=_near_strike(chain,d,"P",spot*(1.0-1.0*sig));k2=_near_strike(chain,d,"P",spot*(1.0-1.5*sig))
   if k1 and k2 and k1>k2:
    s,b=_px(chain,d,k1,"P","sell"),_px(chain,d,k2,"P","buy")
    if s and b and s>b:
     f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(k1-srt,0.0,k1-k2)
     add_cr("Put Spread (Bull)",[f"Buy  Put : {k2:,.0f}",f"Sell Put : {k1:,.0f}"],s-b,k1-k2,pnl,f)
- if ctx["mode"]=="bear_call" and days<=3.0 and not (days<1.8 and (regime=="High" or not gex_pos)):
+ if ctx["mode"]=="bear_call" and _in(days,BEAR_WINDOW):
   k1=_near_strike(chain,d,"C",spot*(1.0+1.0*sig));k2=_near_strike(chain,d,"C",spot*(1.0+1.5*sig))
   if k1 and k2 and k2>k1:
    s,b=_px(chain,d,k1,"C","sell"),_px(chain,d,k2,"C","buy")
    if s and b and s>b:
     f=_opt_fee(spot,s)+_opt_fee(spot,b);pnl=(s-b)-np.clip(srt-k1,0.0,k2-k1)
     add_cr("Call Spread (Bear)",[f"Buy  Call: {k2:,.0f}",f"Sell Call: {k1:,.0f}"],s-b,k2-k1,pnl,f)
- if days>=1.5:
-  m1,m2=(1.0,1.5) if is_shock else (0.75,1.25)
+ if any(_in(days,w) for w in CONDOR_WINDOWS):
+  m1,m2=0.75,1.25
   p1=_near_strike(chain,d,"P",spot*(1.0-m1*sig));p2=_near_strike(chain,d,"P",spot*(1.0-m2*sig))
   c1=_near_strike(chain,d,"C",spot*(1.0+m1*sig));c2=_near_strike(chain,d,"C",spot*(1.0+m2*sig))
   if None not in (p1,p2,c1,c2) and p1>p2 and c2>c1:
@@ -358,7 +357,7 @@ def _credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock):
     f=sum(_opt_fee(spot,x) for x in (bp,sp,sc,bc));cr=(sp-bp)+(sc-bc);w=max(p1-p2,c2-c1)
     pnl=cr-np.clip(p1-srt,0.0,p1-p2)-np.clip(srt-c1,0.0,c2-c1)
     add_cr("Iron Condor",[f"Buy  Put : {p2:,.0f}",f"Sell Put : {p1:,.0f}",f"Sell Call: {c1:,.0f}",f"Buy  Call: {c2:,.0f}"],cr,w,pnl,f)
- if is_shock and days>=1.5:
+ if is_shock and _in(days,FLY_WINDOW):
   k0_c=[k for (e,k,c) in chain if e==d and c=="C" and (e,k,"P") in chain]
   k0=min(k0_c,key=lambda x:abs(x-spot)) if k0_c else None
   if k0 is not None:
@@ -385,15 +384,9 @@ def _best_bear_put(chain,d,srt,wt,spot):
 def _expiry_lines(ctx,mc,chain,m,spot,garch_ann,regime,gex_pos,is_shock):
  iv,exp,days=m;hz=int(min(MC_DAYS,max(1,round(days))));d=exp.date();vrp=round(iv-_term_garch_ann(mc,days),1)
  sig=(iv/100.0)*math.sqrt(days/365.0);st=_exact_st(mc,spot,days);bear_ctx=ctx["mode"]=="bear_call"
- srt,wt=_calibrated(st,min(5,hz),bear_ctx);q=OPTIONS_QTY;rows=[]
- if vrp>=OPTIONS_MIN_VRP_CREDIT:rows+=_credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock)
- if vrp<=OPTIONS_MAX_VRP_DEBIT and bear_ctx and days>=4.0:
-  bd=_best_bear_put(chain,d,srt,wt,spot)
-  if bd:
-   cost=bd["cost"];gain=OPTIONS_WIDTH-cost
-   rows.append({"name":"Put Spread (Bear Debit)","legs":[f"Buy  Put : {bd['long']:,.0f}",f"Sell Put : {bd['short']:,.0f}"],"l1":f"Risk ${cost*q:.2f} | Max Gain ${gain*q:.2f}","rr":gain/cost,"win":bd["p_win"],"ev":bd["ev"]*q,"roi":bd["roi"]})
+ srt,wt=_calibrated(st,min(5,hz),bear_ctx)
+ rows=_credit_rows(ctx,chain,d,spot,sig,srt,wt,days,regime,gex_pos,is_shock,vrp)
  exp_tag=exp.strftime("%m-%d");out=["",f"Exp {exp_tag} ({days:.1f}d) | IV {iv:.1f}% ({vrp:+.1f}%)"]
- if OPTIONS_MAX_VRP_DEBIT<vrp<OPTIONS_MIN_VRP_CREDIT:out.append("🔴 NO TRADE (VRP neutral)");return out,0,exp_tag
  rows=[r for r in rows if r["roi"]>=OPTIONS_MIN_ROI_PCT];rows.sort(key=lambda r:r["roi"],reverse=True);rows=rows[:MAX_SHOW]
  if not rows:out.append(f"🔴 NO TRADE (ROI < {OPTIONS_MIN_ROI_PCT:.0f}%)")
  for i,r in enumerate(rows):
@@ -401,7 +394,7 @@ def _expiry_lines(ctx,mc,chain,m,spot,garch_ann,regime,gex_pos,is_shock):
   out.append(f"🟢 TRADE: {r['name']}");out+=r["legs"];out.append(r["l1"]);out.append(f"R:R 1:{r['rr']:.2f} | Win {r['win']:.0f}%");out.append(f"EV ${r['ev']:+.2f} (ROI {r['roi']:+.0f}%)")
  return out,len(rows),exp_tag
 def build_options_block(ctx,live_spot,mc,garch_ann,z_shock):
- is_shock=z_shock>=SHOCK_Z_MIN
+ is_shock=z_shock>=FLY_Z_MIN
  chain,mk,gex_items,iv_30d=fetch_deribit_snapshot(live_spot);regime,dvol,pct=fetch_dvol_regime(mc.get("garch_hist"),iv_30d)
  tot_gex,st7_gex,flip=_calc_gex_metrics(gex_items,live_spot);gex_pos=True if st7_gex is None else (st7_gex>=0.0)
  call_w,put_w=_gex_walls(gex_items,live_spot);reg_txt=f"GARCH {garch_ann:.1f}% | DVOL "
@@ -414,7 +407,7 @@ def build_options_block(ctx,live_spot,mc,garch_ann,z_shock):
  gamma_lines=["GAMMA GEX",SEP,f"Spot: {live_spot:,.0f}",f"Flip: {flip:,.0f}" if flip else "Flip: n/a",_fmt_wall("Call Wall",call_w),_fmt_wall("Put Wall",put_w),gex_txt]
  lines=["",f"OPTIONS (1-7d | Cross | {OPTIONS_QTY:.2f} BTC)",SEP];total_trades,first_tag=0,""
  if mk and chain:
-  for idx,m in enumerate(_pick_expiries(mk)):
+  for idx,m in enumerate(_pick_expiries(mk,ctx,is_shock)):
    e_lines,cnt,tag=_expiry_lines(ctx,mc,chain,m,live_spot,garch_ann,regime,gex_pos,is_shock)
    if idx==0 and e_lines and e_lines[0]=="":e_lines=e_lines[1:]
    lines+=e_lines
@@ -454,7 +447,7 @@ def build_message():
  if opt_cnt==0:opt_sum="OPTIONS 🔴 NO TRADE"
  elif opt_cnt==1:opt_sum=f"OPTIONS 🟢 1 Trade ({opt_tag})" if not spot_ok else "OPTIONS 🟢 1 Trade"
  else:opt_sum=f"OPTIONS 🟢 {opt_cnt} Trades"
- head=["🟧 BITCOIN v6.2",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
+ head=["🟧 BITCOIN v6.3",stamp,f"Spot: {live_spot:,.0f}",""]+gamma_lines+["",reg_txt,"","STRATEGY",SEP,f"{spot_sum} | {opt_sum}","","Today Structure",f"{'':4s}{'Level':>11s}{'Touch':>9s}{'Break':>8s}",f"R:{mc['res']:>13,.0f}{mc['touch_r']:>8.0f}%{mc['break_r']:>7.0f}%",f"S:{mc['sup']:>13,.0f}{mc['touch_s']:>8.0f}%{mc['break_s']:>7.0f}%","","Week (P10 - P90)",f"1d: {mc['lo1']:,.0f} - {mc['hi1']:,.0f}",f"3d: {mc['lo3']:,.0f} - {mc['hi3']:,.0f}",f"5d: {mc['lo5']:,.0f} - {mc['hi5']:,.0f}"]
  return mono(head+spot_lines+opt_lines),f"{ctx['mode']}|opt={opt_cnt}"
 def _split_html(text,limit=4000):
  if len(text)<=limit:return [text]
@@ -474,7 +467,7 @@ def main():
  if not token or "PEGA_AQUI" in token or not chat_id or "PEGA_AQUI" in chat_id:
   log.error("Falta TELEGRAM_TOKEN o TELEGRAM_CHANNEL");sys.exit("[ERROR] Configura TELEGRAM_TOKEN y TELEGRAM_CHANNEL en el script")
  try:
-  message,status=build_message();log.info("v6.2 Longitud mensaje: %d chars",len(message));send_telegram(message,token,chat_id)
-  log.info("v6.2 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
- except Exception as exc:log.exception("v6.2 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
+  message,status=build_message();log.info("v6.3 Longitud mensaje: %d chars",len(message));send_telegram(message,token,chat_id)
+  log.info("v6.3 Mensaje enviado (%s)",status);print(f"[OK] Mensaje enviado ({status}, {len(message)} chars).\n");print(message)
+ except Exception as exc:log.exception("v6.3 Fallo: %s",exc);sys.exit(f"[ERROR] {exc}")
 if __name__=="__main__":main()
